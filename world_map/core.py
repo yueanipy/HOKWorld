@@ -193,6 +193,20 @@ class MapTargetStatus(str, Enum):
 
 
 @dataclass(frozen=True)
+class TeleportResult:
+    '保存具名传送的成功状态或精确失败阶段。'
+
+    success: bool
+    target: str
+    code: str = "ok"
+    stage: str = "complete"
+    detail: str = ""
+
+    def __bool__(self) -> bool:
+        return self.success
+
+
+@dataclass(frozen=True)
 class MapTarget:
     id: int
     name: str
@@ -707,6 +721,29 @@ class WorldMapNavigator:
 
 
         self._layer: str | None = None
+        self._teleport_failure: TeleportResult | None = None
+
+    def _record_teleport_failure(
+            self, code: str, stage: str, detail: str,
+            *, target: str = "") -> TeleportResult:
+        result = TeleportResult(
+            False, str(target).strip(), str(code), str(stage), str(detail))
+        self._teleport_failure = result
+        return result
+
+    def _failure_or(
+            self, code: str, stage: str, detail: str,
+            *, target: str = "") -> TeleportResult:
+        result = self._teleport_failure
+        if result is None:
+            return self._record_teleport_failure(
+                code, stage, detail, target=target)
+        if target and not result.target:
+            result = TeleportResult(
+                False, str(target).strip(), result.code,
+                result.stage, result.detail)
+            self._teleport_failure = result
+        return result
 
     def _wait_map_stable(self, timeout: float) -> bool:
         '用最近五帧中的三次命中确认地图，并要求末两帧均命中。'
@@ -732,6 +769,9 @@ class WorldMapNavigator:
             stable = self._wait_map_stable(min(timeout, 2.4))
             if stable:
                 self._layer = None
+            else:
+                self._record_teleport_failure(
+                    "map_not_stable", "open_map", "世界地图界面未稳定")
             return stable
 
 
@@ -749,9 +789,14 @@ class WorldMapNavigator:
                     self.ctx.log(
                         f"{self.name}:首次 M 后未确认地图，当前也非角色 HUD{hits}，"
                         "为避免误关地图不再补按 M")
+                    self._record_teleport_failure(
+                        "map_state_unknown", "open_map",
+                        "首次按 M 后既未确认地图，也未确认角色 HUD")
                     return False
                 self.ctx.log(f"{self.name}:确认仍在角色 HUD，补按一次 M")
             if not self.ctx.press("m"):
+                self._record_teleport_failure(
+                    "map_open_input_failed", "open_map", "无法发送打开地图的 M 键")
                 return False
             if self._wait_map_stable(timeout if attempt == 0 else min(timeout, 3.0)):
 
@@ -759,6 +804,8 @@ class WorldMapNavigator:
                 return True
 
         self.ctx.log(f"等待超时:{self.name}打开")
+        self._record_teleport_failure(
+            "map_open_timeout", "open_map", "等待世界地图打开超时")
         return False
 
     def _locate_with_recovery(self) -> tuple[np.ndarray, MapLocation] | None:
@@ -828,6 +875,8 @@ class WorldMapNavigator:
         located = self._locate_with_recovery()
         if located is None:
             self.ctx.log(f"{self.name}:无法读取当前地图缩放")
+            self._record_teleport_failure(
+                "map_scale_unreadable", "prepare_layer", "无法读取当前地图缩放")
             return False
         current_location = located[1]
         scale = float(current_location.scale)
@@ -854,18 +903,27 @@ class WorldMapNavigator:
             notches = direction * batch
             if not self.ctx.scroll(notches, self.LAYER_SCROLL_POINT):
                 self.ctx.log(f"{self.name}:第 {attempts + 1} 次地图缩放输入失败")
+                self._record_teleport_failure(
+                    "map_scale_input_failed", "prepare_layer",
+                    f"第 {attempts + 1} 次地图缩放输入失败")
                 return False
             attempts += 1
             scrolls += batch
             self.ctx.sleep(self.LAYER_SCROLL_SETTLE_S)
             if not self._wait_map_stable(2.4):
                 self.ctx.log(f"{self.name}:缩放后未确认世界地图稳定，停止操作")
+                self._record_teleport_failure(
+                    "map_scale_unstable", "prepare_layer",
+                    "缩放后未确认世界地图稳定")
                 return False
             next_located = self._read_scale_transition(current_location, notches)
             if next_located is None:
                 self.ctx.log(
                     f"{self.name}:缩放后比例跳变或方向错误 "
                     f"(scale={scale:.3f}, notches={notches})，停止操作")
+                self._record_teleport_failure(
+                    "map_scale_transition_invalid", "prepare_layer",
+                    f"缩放后比例跳变或方向错误(scale={scale:.3f}, notches={notches})")
                 return False
             next_scale = float(next_located[1].scale)
             next_error = abs(next_scale - expected)
@@ -878,6 +936,9 @@ class WorldMapNavigator:
                 self.ctx.log(
                     f"{self.name}:连续两次缩放无有效进展 "
                     f"({scale:.3f}->{next_scale:.3f})，停止操作")
+                self._record_teleport_failure(
+                    "map_scale_no_progress", "prepare_layer",
+                    f"连续两次缩放无有效进展({scale:.3f}->{next_scale:.3f})")
                 return False
             current_location = next_located[1]
             scale = next_scale
@@ -885,6 +946,9 @@ class WorldMapNavigator:
         self.ctx.log(
             f"{self.name}:滚轮 {scroll_budget} 格后仍未到达 {desired} 层 "
             f"(scale={scale:.3f}, target={expected:.3f})")
+        self._record_teleport_failure(
+            "map_scale_budget_exhausted", "prepare_layer",
+            f"滚轮 {scroll_budget} 格后仍未到达 {desired} 层")
         return False
 
     def _open_and_prepare_target(self, target: MapTarget) -> bool:
@@ -937,15 +1001,22 @@ class WorldMapNavigator:
         return TargetObservation(
             target, confirmed, MapTargetStatus.COORDINATE_VERIFIED, location)
 
-    def center_target(self, name: str | MapTarget, max_drags: int = 9, *,
+    def center_target(self, name: str | MapTarget,
+                      max_drags: int | None = None, *,
                       layer_ready: bool = False) -> TargetObservation | None:
         target = self.atlas.resolve(name)
 
 
         if not layer_ready and not self._ensure_target_layer(target):
             return None
-        drag_budget = max(1, max(max_drags, 24)
-                          if target.kind is MapTargetKind.POI else max_drags)
+        if max_drags is None:
+            base_budget = (13 if target.kind in (
+                MapTargetKind.NORMAL, MapTargetKind.REGIONAL) else 9)
+        else:
+            base_budget = max(1, int(max_drags))
+        drag_budget = max(base_budget, 24)
+        if target.kind is not MapTargetKind.POI:
+            drag_budget = base_budget
 
 
         max_checks = drag_budget + self.MAX_TRANSIENT_LOCATION_CHECKS + 1
@@ -985,6 +1056,11 @@ class WorldMapNavigator:
             if not self.ctx.drag(self.CENTER, tuple(end), duration_s=0.55):
                 ready = self.ctx.action_ready()
                 input_blocked = not ready
+                if input_blocked:
+                    self._record_teleport_failure(
+                        "drag_input_failed", "center_target",
+                        f"第 {drag_count + 1} 次拖图输入失败",
+                        target=target.name)
                 dev_log(
                     f"[world map] {target.name} drag_input_failed "
                     f"check={check_count}/{max_checks} "
@@ -1161,6 +1237,16 @@ class WorldMapNavigator:
         self.ctx.log(
             f"{self.name}:拖图 {drag_count}/{drag_budget} 次、定位复查 "
             f"{check_count}/{max_checks} 次仍未确认 {target.name}")
+        if drag_count >= drag_budget:
+            self._record_teleport_failure(
+                "drag_budget_exhausted", "center_target",
+                f"已拖图 {drag_count}/{drag_budget} 次，目标仍未进入安全区域",
+                target=target.name)
+        else:
+            self._record_teleport_failure(
+                "target_center_failed", "center_target",
+                f"定位复查 {check_count}/{max_checks} 次仍未确认目标",
+                target=target.name)
         return None
 
     @staticmethod
@@ -1264,6 +1350,9 @@ class WorldMapNavigator:
                     candidate_hits = 1
                 if candidate_hits >= 2:
                     if not self.ctx.click(list_candidate):
+                        self._record_teleport_failure(
+                            "target_list_click_failed", "confirm_target_detail",
+                            "重叠点列表项点击失败", target=target.name)
                         return False
                     self.ctx.log(f"{self.name}:重叠点列表选择 {target.name}")
                     self.ctx.sleep(0.28)
@@ -1273,6 +1362,9 @@ class WorldMapNavigator:
 
         if list_candidate is None or candidate_hits < 2:
             self.ctx.log(f"{self.name}:点击后未确认 {target.name} 详情或同名列表项")
+            self._record_teleport_failure(
+                "target_detail_mismatch", "confirm_target_detail",
+                "点击点位后未确认目标详情或同名列表项", target=target.name)
             return False
 
         deadline = self.ctx.logical_time() + max(1.0, timeout)
@@ -1287,6 +1379,9 @@ class WorldMapNavigator:
                     return True
             self.ctx.sleep(0.18)
         self.ctx.log(f"{self.name}:选择列表项后未出现 {target.name} 详情")
+        self._record_teleport_failure(
+            "target_detail_timeout", "confirm_target_detail",
+            "选择同名列表项后未出现目标详情", target=target.name)
         return False
 
     def _select_target(self, name: str,
@@ -1294,25 +1389,47 @@ class WorldMapNavigator:
         '打开并确认目标详情；clickable 决定允许点击哪些图标状态。'
         try:
             target = self.atlas.resolve(name)
-        except (KeyError, FileNotFoundError) as exc:
+        except KeyError as exc:
             self.ctx.log(f"{self.name}:{exc}")
+            self._record_teleport_failure(
+                "target_not_found", "resolve_target",
+                f"图谱中没有注册目标 {name}", target=name)
+            return None
+        except FileNotFoundError as exc:
+            self.ctx.log(f"{self.name}:{exc}")
+            self._record_teleport_failure(
+                "atlas_asset_missing", "resolve_target",
+                f"世界地图图谱资源缺失: {exc}", target=name)
             return None
         if not self._open_and_prepare_target(target):
             return None
         observation = self.center_target(target, layer_ready=True)
         if observation is None:
+            self._failure_or(
+                "target_center_failed", "center_target",
+                "无法将目标稳定移动到安全点击区域", target=target.name)
             return None
         dev_log(
             f"[world map] target_observation target={name} "
             f"status={observation.status.value} point={observation.point}")
         if observation.target.kind is MapTargetKind.DESTINATION:
             self.ctx.log(f"{self.name}:{name} 是导航目标，不是可点击传送点")
+            self._record_teleport_failure(
+                "target_not_teleportable", "validate_target",
+                "目标是导航坐标，不是可点击传送点", target=target.name)
             return None
         if observation.status not in clickable:
             self.ctx.log(
                 f"{self.name}:{name} 当前状态={observation.status.value}，不点击")
+            self._record_teleport_failure(
+                "target_status_invalid", "validate_target",
+                f"目标图标状态不允许点击: {observation.status.value}",
+                target=target.name)
             return None
         if not self.ctx.click(observation.point):
+            self._record_teleport_failure(
+                "target_click_failed", "click_target",
+                "目标点位点击失败", target=target.name)
             return None
         self.ctx.log(
             f"{self.name}:已点击 {name} 点位(status={observation.status.value})")
@@ -1362,6 +1479,9 @@ class WorldMapNavigator:
                 state = self._target_ui_state(frame, target)
                 if state["matches"] and state["action"] == "前往追踪":
                     self.ctx.log(f"{self.name}:{target.name} 尚未解锁，只能前往追踪")
+                    self._record_teleport_failure(
+                        "target_locked", "find_teleport_action",
+                        "目标尚未解锁，只能前往追踪", target=target.name)
                     return None
                 if (state["matches"] and
                         state["action"] in self.TELEPORT_ACTIONS and
@@ -1369,21 +1489,37 @@ class WorldMapNavigator:
                     return state["action_point"]
             self.ctx.sleep(0.18)
         self.ctx.log(f"{self.name}:{target.name} 详情中未找到可传送按钮")
+        self._record_teleport_failure(
+            "teleport_button_missing", "find_teleport_action",
+            "目标详情中未找到传送或快速前往按钮", target=target.name)
         return None
 
-    def teleport_to(self, name: str, *, timeout: float = 25.0,
-                    arrival_predicate=None) -> bool:
+    def teleport_to_result(self, name: str, *, timeout: float = 25.0,
+                           arrival_predicate=None) -> TeleportResult:
         '传送到具名点，并等待角色 HUD 或调用方给定的到达判据。'
-        target = self._select_target(name, {
+        clean_name = str(name).strip()
+        self._teleport_failure = None
+        if self.ctx.should_stop():
+            return self._record_teleport_failure(
+                "stopped", "resolve_target", "任务已停止", target=clean_name)
+        target = self._select_target(clean_name, {
             MapTargetStatus.AVAILABLE,
             MapTargetStatus.COORDINATE_VERIFIED,
             MapTargetStatus.LOCKED,
         })
         if target is None:
-            return False
+            return self._failure_or(
+                "target_selection_failed", "select_target",
+                "目标选择失败", target=clean_name)
         action_point = self._wait_teleport_action(target)
-        if action_point is None or not self.ctx.click(action_point):
-            return False
+        if action_point is None:
+            return self._failure_or(
+                "teleport_button_missing", "find_teleport_action",
+                "目标详情中未找到传送按钮", target=target.name)
+        if not self.ctx.click(action_point):
+            return self._record_teleport_failure(
+                "teleport_click_failed", "click_teleport_action",
+                "传送按钮点击失败", target=target.name)
         self.ctx.log(f"{self.name}:执行传送 → {target.name}")
         self._layer = None
 
@@ -1394,7 +1530,13 @@ class WorldMapNavigator:
             desc=f"离开地图({target.name})",
         )
         if not left_map:
-            return False
+            if self.ctx.should_stop():
+                return self._record_teleport_failure(
+                    "stopped", "leave_map", "任务在等待离开地图时停止",
+                    target=target.name)
+            return self._record_teleport_failure(
+                "map_exit_timeout", "leave_map",
+                "点击传送后未在限定时间内离开地图", target=target.name)
         predicate = arrival_predicate or rec.in_world_hud
         remaining = max(0.5, deadline - self.ctx.logical_time())
         arrived = self.ctx.wait_until(
@@ -1402,16 +1544,40 @@ class WorldMapNavigator:
             desc=f"传送到达({target.name})",
         )
         if not arrived:
-            return False
+            if self.ctx.should_stop():
+                return self._record_teleport_failure(
+                    "stopped", "confirm_arrival", "任务在等待到达时停止",
+                    target=target.name)
+            return self._record_teleport_failure(
+                "arrival_timeout", "confirm_arrival",
+                "已经离开地图，但未在限定时间内确认角色 HUD",
+                target=target.name)
         self.ctx.log(f"{self.name}:已到达 {target.name}")
-        return True
+        result = TeleportResult(True, target.name)
+        self._teleport_failure = None
+        return result
+
+    def teleport_to(self, name: str, *, timeout: float = 25.0,
+                    arrival_predicate=None) -> bool:
+        '兼容旧调用，仅返回传送是否成功。'
+        return bool(self.teleport_to_result(
+            name, timeout=timeout, arrival_predicate=arrival_predicate))
+
+
+def teleport_to_result(ctx, name: str, *, timeout: float = 25.0,
+                       arrival_predicate=None,
+                       atlas: WorldMapAtlas | None = None) -> TeleportResult:
+    '执行具名传送，并返回可供UI区分阶段的结构化结果。'
+    return WorldMapNavigator(ctx, atlas=atlas).teleport_to_result(
+        name, timeout=timeout, arrival_predicate=arrival_predicate)
 
 
 def teleport_to(ctx, name: str, *, timeout: float = 25.0,
                 arrival_predicate=None, atlas: WorldMapAtlas | None = None) -> bool:
     '一行调用世界地图传送：teleportto(ctx, "云根镇云舟栈")。'
-    return WorldMapNavigator(ctx, atlas=atlas).teleport_to(
-        name, timeout=timeout, arrival_predicate=arrival_predicate)
+    return bool(teleport_to_result(
+        ctx, name, timeout=timeout,
+        arrival_predicate=arrival_predicate, atlas=atlas))
 
 
 def focus_source_coordinate(
