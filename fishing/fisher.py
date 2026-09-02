@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 from capture import GameCapture  # noqa: E402
 from winenv import find_game_hwnd, is_foreground  # noqa: E402
 from fishing.matcher import CLICK_POINT, FishingRecognizer  # noqa: E402
+from paths import is_dev, sessions_dir  # noqa: E402
 from runtime_guard import (  # noqa: E402
     dev_log,
     release_known_keys,
@@ -224,7 +225,7 @@ class FishingBot:
         h, w = frame.shape[:2]
         y0 = int(0.20 * h)
         band = cv2.cvtColor(frame[y0:int(0.66 * h), :], cv2.COLOR_BGR2HSV)
-        H, S, V = band[:, :, 0], band[:, :, 1], band[:, :, 2]
+        H, _, V = band[:, :, 0], band[:, :, 1], band[:, :, 2]
         mask = (((H > 80) & (H < 140)) & (V > 40) & (V < 235)).astype(np.uint8) * 255
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if cnts:
