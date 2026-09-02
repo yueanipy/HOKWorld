@@ -479,7 +479,15 @@ class FishingInterface(ScrollInterface):
             if skipped:
                 text += "，已跳过" + "、".join(skipped)
         elif reason == "teleport_failed":
-            text = "图谱传送失败，路线已停止"
+            failure_target = str(
+                getattr(result, "failure_target", "") or "").strip()
+            failure_detail = str(
+                getattr(result, "failure_detail", "") or "").strip()
+            failure_code = str(
+                getattr(result, "failure_code", "") or "").strip()
+            target_text = f"（{failure_target}）" if failure_target else ""
+            detail_text = failure_detail or failure_code or "未提供具体失败阶段"
+            text = f"图谱传送失败{target_text}：{detail_text}，路线已停止"
         elif reason == "game_closed":
             text = "游戏已关闭，路线已停止"
         elif reason == "worker_exception":
