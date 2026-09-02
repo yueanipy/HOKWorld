@@ -6,10 +6,12 @@ from .core import (
     MapTargetKind,
     MapTargetStatus,
     TargetObservation,
+    TeleportResult,
     WorldMapAtlas,
     WorldMapNavigator,
     focus_source_coordinate,
     teleport_to,
+    teleport_to_result,
 )
 
 __all__ = (
@@ -18,8 +20,10 @@ __all__ = (
     "MapTargetKind",
     "MapTargetStatus",
     "TargetObservation",
+    "TeleportResult",
     "WorldMapAtlas",
     "WorldMapNavigator",
     "focus_source_coordinate",
     "teleport_to",
+    "teleport_to_result",
 )
