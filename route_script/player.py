@@ -20,7 +20,7 @@ from runtime_guard import (
     safe_move_mouse_relative,
     safe_scroll,
 )
-from world_map import WorldMapAtlas, teleport_to
+from world_map import TeleportResult, WorldMapAtlas, teleport_to_result
 
 from .checkpoint_monitor import CheckpointResult, RouteCheckpointMonitor
 from .frame_stream import RouteFrameStream
@@ -50,6 +50,10 @@ class RouteRunResult:
     reason: str
     completed_events: int
     skipped_checkpoints: int = 0
+    failure_code: str = ""
+    failure_stage: str = ""
+    failure_target: str = ""
+    failure_detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,7 @@ class RoutePlayer:
         self._atlas: WorldMapAtlas | None = None
         self._frame_stream: RouteFrameStream | None = None
         self._checkpoint_failure: CheckpointResult | None = None
+        self._last_teleport_result: TeleportResult | None = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -127,6 +132,34 @@ class RoutePlayer:
             self._manual_pause.clear()
             if self._ctx is not None:
                 self._ctx.set_paused(False)
+
+    def _teleport_with_result(
+            self, ctx: DailyContext, target: str, *, timeout: float) -> TeleportResult:
+        raw = teleport_to_result(
+            ctx, target, timeout=timeout, atlas=self._atlas)
+        result = raw if isinstance(raw, TeleportResult) else TeleportResult(
+            bool(raw), target,
+            "ok" if raw else "teleport_failed",
+            "complete" if raw else "unknown",
+            "" if raw else "传送失败，但调用方未提供具体阶段",
+        )
+        self._last_teleport_result = result
+        if not result:
+            self.log(
+                "图谱传送失败 "
+                f"target={result.target or target} code={result.code} "
+                f"stage={result.stage} detail={result.detail}")
+        return result
+
+    def _teleport_run_result(
+            self, completed: int, skipped_checkpoints: int) -> RouteRunResult:
+        result = self._last_teleport_result
+        if result is None:
+            result = TeleportResult(
+                False, "", "teleport_failed", "unknown", "未提供具体失败阶段")
+        return RouteRunResult(
+            False, "teleport_failed", completed, skipped_checkpoints,
+            result.code, result.stage, result.target, result.detail)
 
     def run(self) -> RouteRunResult:
         ctx = DailyContext(log=self.log)
@@ -206,16 +239,19 @@ class RoutePlayer:
                     self.on_state(f"传送到 {self.route.metadata.start_teleport}")
                     self._pause_route_frames()
                     try:
-                        arrived = teleport_to(
+                        teleport_result = self._teleport_with_result(
                             ctx, self.route.metadata.start_teleport,
-                            timeout=30.0, atlas=atlas)
+                            timeout=30.0)
+                        arrived = bool(teleport_result)
                     finally:
                         self._resume_route_frames()
                     if not arrived:
-                        self.log("路线起始传送失败，已停止整条路线")
-                        return RouteRunResult(
-                            False, "teleport_failed", completed,
-                            skipped_coordinates)
+                        self.log(
+                            "路线起始传送失败，已停止整条路线: "
+                            f"{teleport_result.code}/{teleport_result.stage} "
+                            f"{teleport_result.detail}")
+                        return self._teleport_run_result(
+                            completed, skipped_coordinates)
                     anchor = _ReplayAnchor(
                         self.route.metadata.start_teleport, 0.0, 0)
                 self._timeline_start = ctx.logical_time()
@@ -288,9 +324,8 @@ class RoutePlayer:
                             f"{used + 1}/{retry_limit}")
                         if not self._restart_from_anchor(
                                 ctx, navigator, anchor):
-                            return RouteRunResult(
-                                False, "teleport_failed", completed,
-                                skipped_coordinates)
+                            return self._teleport_run_result(
+                                completed, skipped_coordinates)
                         event_index = anchor.next_index
                         continue
                     if event is None:
@@ -299,9 +334,8 @@ class RoutePlayer:
                             False, str(status), completed,
                             skipped_coordinates)
                     if status == "teleport_failed":
-                        return RouteRunResult(
-                            False, "teleport_failed", completed,
-                            skipped_coordinates)
+                        return self._teleport_run_result(
+                            completed, skipped_coordinates)
                     elif status == "fatal":
                         return RouteRunResult(
                             False, "input_failed", completed,
@@ -630,8 +664,9 @@ class RoutePlayer:
                 return "teleport_failed"
             self._pause_route_frames()
             try:
-                ok = teleport_to(
-                    ctx, target, timeout=30.0, atlas=self._atlas)
+                teleport_result = self._teleport_with_result(
+                    ctx, target, timeout=30.0)
+                ok = bool(teleport_result)
 
 
                 self._finish_blocking_action(
@@ -642,7 +677,10 @@ class RoutePlayer:
             finally:
                 self._resume_route_frames()
             if not ok:
-                self.log(f"图谱传送失败：{target}，路线已停止")
+                self.log(
+                    f"图谱传送失败：{target}，路线已停止: "
+                    f"{teleport_result.code}/{teleport_result.stage} "
+                    f"{teleport_result.detail}")
                 return "teleport_failed"
             self.on_state(f"已到达 {target}")
             return "ok"
@@ -775,8 +813,9 @@ class RoutePlayer:
         self._pause_route_frames()
         arrived = False
         try:
-            arrived = teleport_to(
-                ctx, anchor.target, timeout=30.0, atlas=self._atlas)
+            teleport_result = self._teleport_with_result(
+                ctx, anchor.target, timeout=30.0)
+            arrived = bool(teleport_result)
             if arrived:
                 now = ctx.logical_time()
                 self._timeline_start = now - max(0.0, float(anchor.route_at))
@@ -785,7 +824,10 @@ class RoutePlayer:
         finally:
             self._resume_route_frames()
         if not arrived:
-            self.log(f"路线检查点传送失败：{anchor.target}")
+            self.log(
+                f"路线检查点传送失败：{anchor.target}: "
+                f"{teleport_result.code}/{teleport_result.stage} "
+                f"{teleport_result.detail}")
             return False
         self._was_suspended = False
         return True
